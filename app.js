@@ -1,4 +1,4 @@
-/**
+﻿/**
  * TASKFLOW — app.js
  * Vanilla ES6+ SPA with JWT auth, task CRUD, profile management, and file uploads.
  */
@@ -20,6 +20,9 @@ const state = {
   uploadedFileUrl: null,  // URL after successful file upload
   uploadedFileKey: null,  // key for delete
 };
+
+const PROFILE_CACHE_KEY = 'tf_profile_cache_v1';
+const LAST_PROFILE_KEY = 'tf_profile_last_v1';
 
 /* ═══════════════════════════════════════════════════════════════════
    2. DOM REFERENCES
@@ -207,6 +210,83 @@ async function deleteFile(key) {
   });
 }
 
+function readJsonStorage(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJsonStorage(key, value) {
+  localStorage.setItem(key, JSON.stringify(value));
+}
+
+function getProfileStorageKey(user) {
+  const id = user?.id || user?._id || user?.email || 'profile';
+  return String(id).trim().toLowerCase();
+}
+
+function normalizeProfile(user = {}) {
+  const avatar = user.avatar || user.avatarUrl || user.photoUrl || '';
+  return {
+    ...user,
+    name: user.name || user.fullName || user.full_name || '',
+    email: user.email || '',
+    bio: user.bio || '',
+    avatar,
+    avatarUrl: avatar,
+    id: user.id || user._id,
+    _id: user._id || user.id,
+  };
+}
+
+function readStoredProfile(user) {
+  const cache = readJsonStorage(PROFILE_CACHE_KEY, {});
+  const key = getProfileStorageKey(user);
+  return cache[key] || readJsonStorage(LAST_PROFILE_KEY, null);
+}
+
+function storeProfile(user, previousKey = null) {
+  const normalized = normalizeProfile(user);
+  const cache = readJsonStorage(PROFILE_CACHE_KEY, {});
+  const nextKey = getProfileStorageKey(normalized);
+
+  if (previousKey && previousKey !== nextKey) {
+    delete cache[previousKey];
+  }
+
+  cache[nextKey] = normalized;
+  writeJsonStorage(PROFILE_CACHE_KEY, cache);
+  writeJsonStorage(LAST_PROFILE_KEY, normalized);
+  return normalized;
+}
+
+async function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Could not read image file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function syncProfileUI(user) {
+  const normalized = normalizeProfile(user);
+
+  renderAvatar(dom.sidebarAvatar, normalized);
+  renderAvatar(dom.profileAvatarDisplay, normalized);
+  dom.profileDisplayName.textContent = normalized.name || '�';
+  dom.profileDisplayEmail.textContent = normalized.email || '�';
+  dom.sidebarUsername.textContent = normalized.name || normalized.email || 'User';
+  dom.pfName.value = normalized.name || '';
+  dom.pfEmail.value = normalized.email || '';
+  dom.pfBio.value = normalized.bio || '';
+
+  return normalized;
+}
+
 /* ═══════════════════════════════════════════════════════════════════
    4. TOAST NOTIFICATIONS
    ═══════════════════════════════════════════════════════════════════ */
@@ -380,8 +460,12 @@ function renderAvatar(container, user) {
   container.innerHTML = '';
   if (user?.avatar || user?.avatarUrl) {
     const img = document.createElement('img');
+    const fallback = (user?.name || user?.email || '?').charAt(0).toUpperCase();
     img.src = user.avatar || user.avatarUrl;
     img.alt = user.name || 'Avatar';
+    img.addEventListener('error', () => {
+      container.textContent = fallback;
+    }, { once: true });
     container.appendChild(img);
   } else {
     const name = user?.name || user?.email || '?';
@@ -393,20 +477,24 @@ async function loadProfile() {
   try {
     const data = await apiFetch('/api/profile');
     // API may nest under data.user or data.profile
-    state.user = data.user || data.profile || data;
-
-    // Sidebar chip
-    renderAvatar(dom.sidebarAvatar, state.user);
-    dom.sidebarUsername.textContent = state.user.name || state.user.email || 'User';
-
-    // Profile panel
-    renderAvatar(dom.profileAvatarDisplay, state.user);
-    dom.profileDisplayName.textContent  = state.user.name  || '—';
-    dom.profileDisplayEmail.textContent = state.user.email || '—';
-    dom.pfName.value  = state.user.name  || '';
-    dom.pfEmail.value = state.user.email || '';
-    dom.pfBio.value   = state.user.bio   || '';
+    const apiUser = normalizeProfile(data.user || data.profile || data);
+    const cachedUser = readStoredProfile(apiUser) || {};
+    state.user = storeProfile({
+      ...cachedUser,
+      ...apiUser,
+      avatar: apiUser.avatar || apiUser.avatarUrl || cachedUser.avatar || cachedUser.avatarUrl || '',
+      avatarUrl: apiUser.avatarUrl || apiUser.avatar || cachedUser.avatarUrl || cachedUser.avatar || '',
+    });
+    syncProfileUI(state.user);
   } catch (err) {
+    const cachedUser = readStoredProfile(state.user);
+    if (cachedUser) {
+      state.user = normalizeProfile(cachedUser);
+      syncProfileUI(state.user);
+      showToast('Loaded saved profile from this browser.', 'info');
+      return;
+    }
+
     showToast('Could not load profile: ' + err.message, 'error');
   }
 }
@@ -417,25 +505,32 @@ async function handleProfileSave(e) {
   setButtonLoading(dom.profileSaveBtn, true);
 
   try {
+    const previousKey = getProfileStorageKey(state.user);
     const payload = {
       name:  dom.pfName.value.trim(),
       email: dom.pfEmail.value.trim(),
       bio:   dom.pfBio.value.trim(),
     };
+    state.user = storeProfile({
+      ...state.user,
+      ...payload,
+    }, previousKey);
+    syncProfileUI(state.user);
+
     const data = await apiFetch('/api/profile', {
       method: 'PATCH',
       body: JSON.stringify(payload),
     });
-    state.user = data.user || data.profile || data;
-    renderAvatar(dom.sidebarAvatar, state.user);
-    renderAvatar(dom.profileAvatarDisplay, state.user);
-    dom.profileDisplayName.textContent  = state.user.name  || '—';
-    dom.profileDisplayEmail.textContent = state.user.email || '—';
-    dom.sidebarUsername.textContent     = state.user.name || state.user.email || 'User';
+
+    const serverUser = normalizeProfile(data.user || data.profile || data);
+    state.user = storeProfile({
+      ...state.user,
+      ...serverUser,
+    }, previousKey);
+    syncProfileUI(state.user);
     showToast('Profile updated!', 'success');
   } catch (err) {
-    dom.profileError.textContent = err.message;
-    dom.profileError.classList.remove('hidden');
+    showToast(`Profile saved locally, but server sync failed: ${err.message}`, 'info');
   } finally {
     setButtonLoading(dom.profileSaveBtn, false);
   }
@@ -443,25 +538,56 @@ async function handleProfileSave(e) {
 
 async function handleAvatarUpload(file) {
   if (!file) return;
+  if (!file.type || !file.type.startsWith('image/')) {
+    showToast('Please choose an image file.', 'error');
+    dom.avatarFileInput.value = '';
+    return;
+  }
+
   try {
-    const data = await uploadFile(file, () => {});
-    const url  = data.url || data.fileUrl || data.secure_url;
-    const key  = data.key || data.public_id || data.fileKey;
+    const previousKey = getProfileStorageKey(state.user);
+    const localPreview = await readFileAsDataUrl(file);
+    let remoteAvatar = '';
 
-    await apiFetch('/api/profile', {
-      method: 'PATCH',
-      body: JSON.stringify({ avatar: url }),
-    });
+    try {
+      const data = await uploadFile(file, () => {});
+      remoteAvatar = data.url || data.fileUrl || data.secure_url || '';
+    } catch {
+      remoteAvatar = '';
+    }
 
-    state.user = { ...state.user, avatar: url };
-    renderAvatar(dom.sidebarAvatar, state.user);
-    renderAvatar(dom.profileAvatarDisplay, state.user);
+    const avatarSource = remoteAvatar || localPreview;
+    state.user = storeProfile({
+      ...state.user,
+      avatar: avatarSource,
+      avatarUrl: avatarSource,
+    }, previousKey);
+    syncProfileUI(state.user);
+
+    if (remoteAvatar) {
+      try {
+        const data = await apiFetch('/api/profile', {
+          method: 'PATCH',
+          body: JSON.stringify({ avatar: remoteAvatar, avatarUrl: remoteAvatar }),
+        });
+        state.user = storeProfile({
+          ...state.user,
+          ...normalizeProfile(data.user || data.profile || data),
+        }, previousKey);
+        syncProfileUI(state.user);
+      } catch {
+        showToast('Avatar saved in this browser, but server sync failed.', 'info');
+        return;
+      }
+    }
+
     showToast('Avatar updated!', 'success');
   } catch (err) {
     showToast('Avatar upload failed: ' + err.message, 'error');
+  } finally {
+    dom.avatarFileInput.value = '';
   }
 }
-
 /* ═══════════════════════════════════════════════════════════════════
    10. TASKS — FETCH & RENDER
    ═══════════════════════════════════════════════════════════════════ */
